@@ -28,13 +28,17 @@ def schema():
     c.executescript('''
     CREATE TABLE IF NOT EXISTS keys(code TEXT PRIMARY KEY,buyer TEXT,plan TEXT,pcs INTEGER,created_at TEXT,valid_until TEXT,updates_until TEXT,blocked INTEGER DEFAULT 0,note TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS activations(code TEXT,machine_id TEXT,activated_at TEXT,last_seen TEXT,PRIMARY KEY(code,machine_id));
-    CREATE TABLE IF NOT EXISTS trials(machine_id TEXT PRIMARY KEY,started_at TEXT);
+    CREATE TABLE IF NOT EXISTS trials(machine_id TEXT PRIMARY KEY,started_at TEXT,name TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS prices(plan TEXT,pcs INTEGER,price INTEGER,PRIMARY KEY(plan,pcs));
     CREATE TABLE IF NOT EXISTS charges(txid TEXT PRIMARY KEY,code TEXT,machine_id TEXT,plan TEXT,pcs INTEGER,amount INTEGER,status TEXT,created_at TEXT,paid_at TEXT,buyer TEXT DEFAULT '');
     CREATE TABLE IF NOT EXISTS updates(version TEXT PRIMARY KEY,filename TEXT,notes TEXT,uploaded_at TEXT);
     CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);
     ''')
     c.commit(); c.close()
+    try:
+        c2 = db(); c2.execute("ALTER TABLE trials ADD COLUMN name TEXT DEFAULT ''"); c2.commit(); c2.close()
+    except Exception:
+        pass
 
 def get_meta(k, d=''):
     c = db(); r = c.execute('SELECT v FROM meta WHERE k=?', (k,)).fetchone(); c.close()
@@ -119,6 +123,14 @@ class H(BaseHTTPRequestHandler):
             c = db(); rows = c.execute('SELECT * FROM keys ORDER BY created_at DESC').fetchall()
             out = [key_view(c, r) for r in rows]; c.close()
             return self._json(200, {'keys': out})
+        if p.path == '/api/admin/trials' and self._admin():
+            c = db(); rows = c.execute('SELECT * FROM trials ORDER BY started_at DESC').fetchall(); c.close()
+            out = []
+            for r in rows:
+                try: used = (datetime.strptime(today(), '%Y-%m-%d') - datetime.strptime(r['started_at'], '%Y-%m-%d')).days
+                except Exception: used = 0
+                out.append({'name': r['name'] or '', 'started_at': r['started_at'], 'days_left': max(0, TRIAL_DAYS - used)})
+            return self._json(200, {'trials': out})
         if p.path == '/api/admin/backup' and self._admin():
             c = db()
             out = {'keys': [dict(r) for r in c.execute('SELECT * FROM keys').fetchall()],
@@ -134,10 +146,13 @@ class H(BaseHTTPRequestHandler):
             m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
             if not m: return self._json(400, {'error': 'máquina inválida'})
             c = db(); r = c.execute('SELECT started_at FROM trials WHERE machine_id=?', (m,)).fetchone()
+            nm = str(b.get('name', '')).strip()[:80]
             if not r:
-                c.execute('INSERT INTO trials(machine_id,started_at) VALUES(?,?)', (m, today())); c.commit()
+                c.execute('INSERT INTO trials(machine_id,started_at,name) VALUES(?,?,?)', (m, today(), nm)); c.commit()
                 start = today()
-            else: start = r['started_at']
+            else:
+                start = r['started_at']
+                if nm: c.execute('UPDATE trials SET name=? WHERE machine_id=?', (nm, m)); c.commit()
             c.close()
             used = (datetime.strptime(today(), '%Y-%m-%d') - datetime.strptime(start, '%Y-%m-%d')).days
             return self._json(200, {'ok': True, 'started_at': start, 'days_left': max(0, TRIAL_DAYS - used)})
