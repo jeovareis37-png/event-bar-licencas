@@ -71,6 +71,111 @@ def get_meta(k, d=''):
 def set_meta(k, v):
     c = db(); c.execute('INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v', (k, v)); c.commit(); c.close()
 
+# ---- Efí (Pix automático) ----
+EFI_ID = os.environ.get('EFI_CLIENT_ID', '').strip()
+EFI_SECRET = os.environ.get('EFI_CLIENT_SECRET', '').strip()
+EFI_KEY = os.environ.get('EFI_PIX_KEY', '').strip()
+EFI_BASE = 'https://pix-h.api.efipay.com.br' if os.environ.get('EFI_ENV', '').strip() == 'sandbox' else 'https://pix.api.efipay.com.br'
+EFI_WEBHOOK_URL = os.environ.get('EFI_WEBHOOK_URL', '').strip()  # ex: https://event-bar-licencas.onrender.com/api/efi/webhook
+EFI_CERT_B64 = os.environ.get('EFI_CERT_B64', '').strip()
+_efi_token = {'v': '', 'exp': 0}
+
+def efi_configured():
+    return bool(EFI_ID and EFI_SECRET and EFI_KEY and EFI_CERT_B64 and EFI_WEBHOOK_URL)
+
+def _efi_cert_path():
+    p = os.path.join(DATA, 'efi-cert.pem')
+    if EFI_CERT_B64:
+        try:
+            data = base64.b64decode(EFI_CERT_B64)
+            if not os.path.exists(p) or open(p, 'rb').read() != data:
+                open(p, 'wb').write(data)
+        except Exception:
+            pass
+    return p
+
+def _efi_conn():
+    import http.client, ssl
+    ctx = ssl.create_default_context()
+    ctx.load_cert_chain(_efi_cert_path())
+    host = EFI_BASE.replace('https://', '')
+    return http.client.HTTPSConnection(host, 443, context=ctx, timeout=30)
+
+def _efi_req(method, path, body=None, token=True):
+    conn = _efi_conn()
+    headers = {'Content-Type': 'application/json'}
+    if token:
+        headers['Authorization'] = 'Bearer ' + efi_get_token()
+    b = json.dumps(body).encode() if body is not None else None
+    conn.request(method, path, b, headers)
+    r = conn.getresponse(); raw = r.read()
+    conn.close()
+    try: return r.status, json.loads(raw or b'{}')
+    except Exception: return r.status, {}
+
+def efi_get_token():
+    if _efi_token['v'] and time.time() < _efi_token['exp'] - 60:
+        return _efi_token['v']
+    conn = _efi_conn()
+    auth = base64.b64encode(('%s:%s' % (EFI_ID, EFI_SECRET)).encode()).decode()
+    body = json.dumps({'grant_type': 'client_credentials'}).encode()
+    conn.request('POST', '/oauth/token', body, {'Content-Type': 'application/json', 'Authorization': 'Basic ' + auth})
+    r = conn.getresponse(); raw = r.read(); conn.close()
+    d = json.loads(raw or b'{}')
+    if r.status != 200 or 'access_token' not in d:
+        raise Exception('Efí recusou o acesso (%s). Confira Client_Id, Client_Secret e certificado.' % r.status)
+    _efi_token['v'] = d['access_token']; _efi_token['exp'] = time.time() + int(d.get('expires_in', 3600))
+    return _efi_token['v']
+
+def efi_new_txid():
+    return 'EB' + secrets.token_hex(12).upper()  # 26 chars, regra da Efí: 26-35 letras/números
+
+def efi_create_charge(txid, cents):
+    st, d = _efi_req('PUT', '/v2/cob/' + txid, {
+        'calendario': {'expiracao': 3600},
+        'valor': {'original': '%.2f' % (cents / 100.0)},
+        'chave': EFI_KEY,
+        'solicitacaoPagador': 'Event Bar - licenca'})
+    if st not in (200, 201) or 'loc' not in d:
+        raise Exception('Efí não criou a cobrança (%s): %s' % (st, str(d)[:200]))
+    st2, q = _efi_req('GET', '/v2/loc/%s/qrcode' % d['loc']['id'])
+    if st2 != 200 or 'qrcode' not in q:
+        raise Exception('Efí não devolveu o QR Code (%s).' % st2)
+    return q.get('qrcode', ''), q.get('imagemQrcode', '')
+
+def efi_check_paid(txid, cents):
+    st, d = _efi_req('GET', '/v2/cob/' + txid)
+    if st != 200: return False
+    if d.get('status') != 'CONCLUIDA': return False
+    try: return abs(float(d['valor']['original']) - cents / 100.0) < 0.01
+    except Exception: return True
+
+def efi_register_webhook():
+    st, d = _efi_req('PUT', '/v2/webhook/' + EFI_KEY, {'webhookUrl': EFI_WEBHOOK_URL})
+    return st in (200, 201), '%s %s' % (st, str(d)[:200])
+
+def efi_mark_paid(txid):
+    c = db(); r = c.execute('SELECT * FROM charges WHERE txid=?', (txid,)).fetchone()
+    done = False
+    if r and r['status'] != 'pago':
+        c.execute("UPDATE charges SET status='pago',paid_at=? WHERE txid=?", (iso(now()), txid))
+        if not r['code']:
+            code = new_code()
+            vu = '' if r['plan'] == 'vitalicio' else iso(add_months(now(), PLANS[r['plan']]))[:10]
+            uu = iso(add_months(now(), 12))[:10] if r['plan'] == 'vitalicio' else vu
+            c.execute('INSERT INTO keys(code,buyer,plan,pcs,created_at,valid_until,updates_until,note) VALUES(?,?,?,?,?,?,?,?)',
+                      (code, r['buyer'] or 'Compra pelo programa', r['plan'], r['pcs'], iso(now()), vu, uu, 'txid ' + txid))
+            c.execute('INSERT INTO activations(code,machine_id,activated_at,last_seen) VALUES(?,?,?,?)', (code, r['machine_id'], iso(now()), iso(now())))
+            c.execute('UPDATE charges SET code=? WHERE txid=?', (code, txid))
+        else:
+            k = c.execute('SELECT * FROM keys WHERE code=?', (r['code'],)).fetchone()
+            if k and r['plan'] in PLANS:
+                base = datetime.strptime(k['valid_until'], '%Y-%m-%d') if k['valid_until'] and k['valid_until'] >= today() else now()
+                nv = iso(add_months(base, PLANS[r['plan']]))[:10]
+                c.execute('UPDATE keys SET valid_until=?,updates_until=? WHERE code=?', (nv, nv, r['code']))
+        c.commit(); done = True
+    c.close(); return done
+
 def new_code():
     raw = secrets.token_hex(6).upper()
     return 'EVB-%s-%s-%s' % (raw[0:4], raw[4:8], raw[8:12])
@@ -210,14 +315,19 @@ class H(BaseHTTPRequestHandler):
             if pcs < 1 or pcs > 50 or not m: return self._json(400, {'error': 'Confira os dados da compra.'})
             c = db(); pr = c.execute('SELECT price FROM prices WHERE plan=? AND pcs=?', (plan, pcs)).fetchone()
             if not pr: c.close(); return self._json(400, {'error': 'Preço deste plano ainda não definido. Fale com o suporte.'})
-            txid = 'EB' + secrets.token_hex(8).upper()
+            txid = efi_new_txid()
             c.execute('INSERT INTO charges(txid,code,machine_id,plan,pcs,amount,status,created_at,buyer) VALUES(?,?,?,?,?,?,?,?,?)',
                       (txid, '', m, plan, pcs, pr['price'], 'pendente', iso(now()), buyer))
             c.commit(); c.close()
-            if get_meta('efi_ready') == '1':
-                pass  # gerar cobranca Efi aqui
-            return self._json(200, {'txid': txid, 'amount': pr['price'], 'status': 'pendente',
-                                    'message': 'Cobrança criada. O QR Code do Pix aparecerá aqui quando o Pix automático estiver ligado.'})
+            resp = {'txid': txid, 'amount': pr['price'], 'status': 'pendente',
+                    'message': 'Cobrança criada. O QR Code do Pix aparecerá aqui quando o Pix automático estiver ligado.'}
+            if get_meta('efi_ready') == '1' and efi_configured():
+                try:
+                    copia, img = efi_create_charge(txid, pr['price'])
+                    resp.update(pix_code=copia, pix_qr=img, message='Pague com o Pix abaixo.')
+                except Exception as e:
+                    resp['message'] = 'Não consegui gerar o QR agora. Tente de novo em instantes. (%s)' % str(e)[:60]
+            return self._json(200, resp)
         if p.path == '/api/renew/start':
             code = str(b.get('code', '')).strip().upper(); plan = str(b.get('plan', '')).strip()
             m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
@@ -226,15 +336,19 @@ class H(BaseHTTPRequestHandler):
             if not r: c.close(); return self._json(404, {'error': 'Chave não encontrada.'})
             pr = c.execute('SELECT price FROM prices WHERE plan=? AND pcs=?', (plan, r['pcs'])).fetchone()
             if not pr: c.close(); return self._json(400, {'error': 'Preço deste plano ainda não definido. Fale com o suporte.'})
-            txid = 'EB' + secrets.token_hex(8).upper()
+            txid = efi_new_txid()
             c.execute('INSERT INTO charges(txid,code,machine_id,plan,pcs,amount,status,created_at) VALUES(?,?,?,?,?,?,?,?)',
                       (txid, code, m, plan, r['pcs'], pr['price'], 'pendente', iso(now())))
             c.commit(); c.close()
-            # Pix automatico (Efi) entra quando as credenciais estiverem configuradas (LIC_EFI_OK=1).
-            if get_meta('efi_ready') == '1':
-                pass  # gerar cobranca Efi aqui
-            return self._json(200, {'txid': txid, 'amount': pr['price'], 'status': 'pendente',
-                                    'message': 'Cobrança criada. O QR Code do Pix aparecerá aqui quando o Pix automático estiver ligado.'})
+            resp = {'txid': txid, 'amount': pr['price'], 'status': 'pendente',
+                    'message': 'Cobrança criada. O QR Code do Pix aparecerá aqui quando o Pix automático estiver ligado.'}
+            if get_meta('efi_ready') == '1' and efi_configured():
+                try:
+                    copia, img = efi_create_charge(txid, pr['price'])
+                    resp.update(pix_code=copia, pix_qr=img, message='Pague com o Pix abaixo.')
+                except Exception as e:
+                    resp['message'] = 'Não consegui gerar o QR agora. Tente de novo em instantes. (%s)' % str(e)[:60]
+            return self._json(200, resp)
         if p.path == '/api/renew/check':
             txid = str(b.get('txid', '')).strip()
             c = db(); r = c.execute('SELECT * FROM charges WHERE txid=?', (txid,)).fetchone()
@@ -247,27 +361,41 @@ class H(BaseHTTPRequestHandler):
                 out['code'] = r['code']
             c.close(); return self._json(200, out)
         if p.path == '/api/efi/webhook':
-            # Efí chama aqui quando o Pix cai. Marca pago e estende a validade.
-            txid = str(b.get('txid', '')).strip()
-            c = db(); r = c.execute('SELECT * FROM charges WHERE txid=?', (txid,)).fetchone()
-            if r and r['status'] != 'pago':
-                c.execute("UPDATE charges SET status='pago',paid_at=? WHERE txid=?", (iso(now()), txid))
-                if not r['code']:
-                    code = new_code()
-                    vu = '' if r['plan'] == 'vitalicio' else iso(add_months(now(), PLANS[r['plan']]))[:10]
-                    uu = iso(add_months(now(), 12))[:10] if r['plan'] == 'vitalicio' else vu
-                    c.execute('INSERT INTO keys(code,buyer,plan,pcs,created_at,valid_until,updates_until,note) VALUES(?,?,?,?,?,?,?,?)',
-                              (code, r['buyer'] or 'Compra pelo programa', r['plan'], r['pcs'], iso(now()), vu, uu, 'txid ' + txid))
-                    c.execute('INSERT INTO activations(code,machine_id,activated_at,last_seen) VALUES(?,?,?,?)', (code, r['machine_id'], iso(now()), iso(now())))
-                    c.execute('UPDATE charges SET code=? WHERE txid=?', (code, txid))
-                else:
-                    k = c.execute('SELECT * FROM keys WHERE code=?', (r['code'],)).fetchone()
-                    if k and r['plan'] in PLANS:
-                        base = datetime.strptime(k['valid_until'], '%Y-%m-%d') if k['valid_until'] and k['valid_until'] >= today() else now()
-                        nv = iso(add_months(base, PLANS[r['plan']]))[:10]
-                        c.execute('UPDATE keys SET valid_until=?,updates_until=? WHERE code=?', (nv, nv, r['code']))
-                c.commit()
-            c.close(); return self._json(200, {'ok': True})
+            # Efí chama aqui quando o Pix cai (formato {"pix":[{"txid":...}]}). Marca pago e estende a validade.
+            txids = []
+            if isinstance(b.get('pix'), list):
+                txids = [str(x.get('txid', '')).strip() for x in b['pix'] if isinstance(x, dict)]
+            elif b.get('txid'):
+                txids = [str(b.get('txid')).strip()]
+            for tx in txids:
+                if not tx: continue
+                if get_meta('efi_ready') == '1' and efi_configured():
+                    try:
+                        c0 = db(); rr = c0.execute('SELECT amount FROM charges WHERE txid=?', (tx,)).fetchone(); c0.close()
+                        if not rr or not efi_check_paid(tx, rr['amount']): continue
+                    except Exception:
+                        continue
+                efi_mark_paid(tx)
+            return self._json(200, {'ok': True})
+        if p.path == '/api/admin/efi/status' and self._admin():
+            return self._json(200, {'configured': efi_configured(), 'ready': get_meta('efi_ready') == '1',
+                                    'env': os.environ.get('EFI_ENV', '').strip() or 'producao',
+                                    'key_suffix': EFI_KEY[-4:] if EFI_KEY else ''})
+        if p.path == '/api/admin/efi/setup' and self._admin():
+            if not efi_configured():
+                return self._json(400, {'error': 'Faltam credenciais da Efí no servidor (Client_Id, Client_Secret, chave Pix, certificado).'})
+            try:
+                efi_get_token()
+            except Exception as e:
+                return self._json(400, {'error': str(e)[:150]})
+            ok, det = efi_register_webhook()
+            if not ok:
+                return self._json(400, {'error': 'A Efí não aceitou o aviso de pagamento (webhook): ' + det[:120]})
+            set_meta('efi_ready', '1')
+            return self._json(200, {'ok': True, 'ready': True})
+        if p.path == '/api/admin/efi/off' and self._admin():
+            set_meta('efi_ready', '0')
+            return self._json(200, {'ok': True, 'ready': False})
         if p.path == '/api/admin/key' and self._admin():
             buyer = str(b.get('buyer', '')).strip()[:80]; plan = str(b.get('plan', '')).strip()
             pcs = int(b.get('pcs') or 1)
