@@ -249,8 +249,18 @@ class H(BaseHTTPRequestHandler):
             c = db()
             for r in rows:
                 if r.get('plan') in list(PLANS) + ['vitalicio']:
-                    c.execute('INSERT INTO prices(plan,pcs,price) VALUES(?,?,?) ON CONFLICT(plan,pcs) DO UPDATE SET price=excluded.price',
-                              (r['plan'], int(r.get('pcs') or 1), int(r.get('price') or 0)))
+                    if int(r.get('price') or 0) <= 0:
+                        c.execute('DELETE FROM prices WHERE plan=? AND pcs=?', (r['plan'], int(r.get('pcs') or 1)))
+                    else:
+                        c.execute('INSERT INTO prices(plan,pcs,price) VALUES(?,?,?) ON CONFLICT(plan,pcs) DO UPDATE SET price=excluded.price',
+                                  (r['plan'], int(r.get('pcs') or 1), int(r.get('price') or 0)))
+            c.commit(); c.close(); return self._json(200, {'ok': True})
+        if p.path == '/api/admin/delete' and self._admin():
+            code = str(b.get('code', '')).strip().upper()
+            c = db()
+            c.execute('DELETE FROM activations WHERE code=?', (code,))
+            c.execute('DELETE FROM keys WHERE code=?', (code,))
+            c.execute('DELETE FROM charges WHERE code=?', (code,))
             c.commit(); c.close(); return self._json(200, {'ok': True})
         if p.path == '/api/admin/restore' and self._admin():
             ks = b.get('keys') or []; ps = b.get('prices') or []
@@ -268,7 +278,10 @@ class H(BaseHTTPRequestHandler):
         if p.path == '/api/admin/update' and self._admin():
             ver = str(b.get('version', '')).strip(); notes = str(b.get('notes', '')).strip()[:400]
             data = b.get('file_base64') or ''
-            if not ver or not data: return self._json(400, {'error': 'Versão e arquivo são obrigatórios.'})
+            if ver and not data:
+                c = db(); c.execute('DELETE FROM updates WHERE version=?', (ver,)); c.commit(); c.close()
+                return self._json(200, {'ok': True, 'deleted': ver})
+            if not ver: return self._json(400, {'error': 'Informe a versão.'})
             raw = base64.b64decode(data)
             fn = 'event-bar-%s.exe' % re.sub(r'[^0-9.]', '', ver)
             with open(os.path.join(UP_DIR, fn), 'wb') as f: f.write(raw)
