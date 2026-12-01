@@ -1,0 +1,287 @@
+# Event Bar - Servidor de Licencas (stdlib only)
+# Roda na nuvem (Render). Guarda chaves, testes, ativacoes, precos, cobrancas e atualizacoes.
+import json, os, re, secrets, sqlite3, time, hashlib, base64
+from datetime import datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+DATA = os.environ.get('LIC_DATA', os.path.join(os.path.dirname(os.path.abspath(__file__)), 'dados'))
+os.makedirs(DATA, exist_ok=True)
+DB = os.path.join(DATA, 'licencas.db')
+ADMIN_TOKEN = os.environ.get('LIC_ADMIN_TOKEN', '')
+PORT = int(os.environ.get('PORT', '8600'))
+TRIAL_DAYS = 7
+PLANS = {'mensal': 1, 'bimestral': 2, 'anual': 12}
+UP_DIR = os.path.join(DATA, 'updates'); os.makedirs(UP_DIR, exist_ok=True)
+
+def now(): return datetime.now()
+def iso(d): return d.strftime('%Y-%m-%dT%H:%M:%S')
+def today(): return datetime.now().strftime('%Y-%m-%d')
+
+def db():
+    c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
+    c.execute('PRAGMA journal_mode=WAL')
+    return c
+
+def schema():
+    c = db()
+    c.executescript('''
+    CREATE TABLE IF NOT EXISTS keys(code TEXT PRIMARY KEY,buyer TEXT,plan TEXT,pcs INTEGER,created_at TEXT,valid_until TEXT,updates_until TEXT,blocked INTEGER DEFAULT 0,note TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS activations(code TEXT,machine_id TEXT,activated_at TEXT,last_seen TEXT,PRIMARY KEY(code,machine_id));
+    CREATE TABLE IF NOT EXISTS trials(machine_id TEXT PRIMARY KEY,started_at TEXT);
+    CREATE TABLE IF NOT EXISTS prices(plan TEXT,pcs INTEGER,price INTEGER,PRIMARY KEY(plan,pcs));
+    CREATE TABLE IF NOT EXISTS charges(txid TEXT PRIMARY KEY,code TEXT,machine_id TEXT,plan TEXT,pcs INTEGER,amount INTEGER,status TEXT,created_at TEXT,paid_at TEXT,buyer TEXT DEFAULT '');
+    CREATE TABLE IF NOT EXISTS updates(version TEXT PRIMARY KEY,filename TEXT,notes TEXT,uploaded_at TEXT);
+    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);
+    ''')
+    c.commit(); c.close()
+
+def get_meta(k, d=''):
+    c = db(); r = c.execute('SELECT v FROM meta WHERE k=?', (k,)).fetchone(); c.close()
+    return r['v'] if r else d
+def set_meta(k, v):
+    c = db(); c.execute('INSERT INTO meta(k,v) VALUES(?,?) ON CONFLICT(k) DO UPDATE SET v=excluded.v', (k, v)); c.commit(); c.close()
+
+def new_code():
+    raw = secrets.token_hex(6).upper()
+    return 'EVB-%s-%s-%s' % (raw[0:4], raw[4:8], raw[8:12])
+
+def add_months(d, months):
+    m = d.month - 1 + months; y = d.year + m // 12; m = m % 12 + 1
+    import calendar
+    day = min(d.day, calendar.monthrange(y, m)[1])
+    return d.replace(year=y, month=m, day=day)
+
+def key_view(c, r):
+    acts = c.execute('SELECT machine_id,last_seen FROM activations WHERE code=?', (r['code'],)).fetchall()
+    vu = r['valid_until']
+    days = None
+    if vu:
+        days = (datetime.strptime(vu, '%Y-%m-%d') - datetime.strptime(today(), '%Y-%m-%d')).days
+    return {'code': r['code'], 'buyer': r['buyer'], 'plan': r['plan'], 'pcs': r['pcs'],
+            'created_at': r['created_at'], 'valid_until': vu, 'updates_until': r['updates_until'],
+            'blocked': bool(r['blocked']), 'note': r['note'], 'days_left': days,
+            'machines': len(acts), 'overuse': len(acts) > r['pcs'],
+            'last_seen': max([a['last_seen'] for a in acts], default='')}
+
+def key_status(c, code, machine):
+    r = c.execute('SELECT * FROM keys WHERE code=?', (code,)).fetchone()
+    if not r: return {'ok': False, 'error': 'Chave não encontrada. Confira e tente de novo.'}
+    if r['blocked']: return {'ok': False, 'blocked': True, 'error': 'Esta chave foi bloqueada. Fale com o suporte.'}
+    act = c.execute('SELECT 1 FROM activations WHERE code=? AND machine_id=?', (code, machine)).fetchone()
+    if not act: return {'ok': False, 'error': 'Esta chave não está ativada neste computador.'}
+    c.execute('UPDATE activations SET last_seen=? WHERE code=? AND machine_id=?', (iso(now()), code, machine)); c.commit()
+    out = {'ok': True, 'plan': r['plan'], 'valid_until': r['valid_until'], 'updates_until': r['updates_until'], 'blocked': False}
+    if r['valid_until']:
+        out['days_left'] = (datetime.strptime(r['valid_until'], '%Y-%m-%d') - datetime.strptime(today(), '%Y-%m-%d')).days
+    return out
+
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a): pass
+    def _json(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False).encode()
+        self.send_response(code); self.send_header('Content-Type', 'application/json; charset=utf-8')
+        self.send_header('Content-Length', str(len(b))); self.send_header('Access-Control-Allow-Origin', '*'); self.end_headers()
+        self.wfile.write(b)
+    def _body(self):
+        n = int(self.headers.get('Content-Length') or 0)
+        try: return json.loads(self.rfile.read(n) or b'{}')
+        except Exception: return {}
+    def _admin(self):
+        return ADMIN_TOKEN and self.headers.get('Authorization') == 'Bearer ' + ADMIN_TOKEN
+    def do_OPTIONS(self):
+        self.send_response(204); self.send_header('Access-Control-Allow-Origin', '*')
+        self.send_header('Access-Control-Allow-Headers', 'Content-Type,Authorization'); self.send_header('Access-Control-Allow-Methods', 'GET,POST'); self.end_headers()
+    def do_GET(self):
+        p = urlparse(self.path)
+        if p.path == '/health': return self._json(200, {'ok': True, 'service': 'event-bar-licencas', 'time': iso(now())})
+        if p.path == '/api/update/latest':
+            q = parse_qs(p.query); ver = (q.get('version') or [''])[0]
+            c = db(); r = c.execute('SELECT * FROM updates ORDER BY uploaded_at DESC LIMIT 1').fetchone(); c.close()
+            if r and r['version'] != ver:
+                return self._json(200, {'update': True, 'version': r['version'], 'notes': r['notes'], 'url': '/api/update/download/' + r['filename']})
+            return self._json(200, {'update': False})
+        if p.path.startswith('/api/update/download/'):
+            fn = os.path.basename(p.path.rsplit('/', 1)[1]); fp = os.path.join(UP_DIR, fn)
+            if not os.path.exists(fp): return self._json(404, {'error': 'não encontrado'})
+            self.send_response(200); self.send_header('Content-Type', 'application/octet-stream')
+            self.send_header('Content-Length', str(os.path.getsize(fp))); self.end_headers()
+            with open(fp, 'rb') as f:
+                while True:
+                    chunk = f.read(65536)
+                    if not chunk: break
+                    self.wfile.write(chunk)
+            return
+        if p.path == '/api/prices':
+            c = db(); rows = c.execute('SELECT * FROM prices').fetchall(); c.close()
+            return self._json(200, {'prices': [{'plan': r['plan'], 'pcs': r['pcs'], 'price': r['price']} for r in rows]})
+        if p.path == '/api/admin/keys' and self._admin():
+            c = db(); rows = c.execute('SELECT * FROM keys ORDER BY created_at DESC').fetchall()
+            out = [key_view(c, r) for r in rows]; c.close()
+            return self._json(200, {'keys': out})
+        if p.path == '/api/admin/backup' and self._admin():
+            c = db()
+            out = {'keys': [dict(r) for r in c.execute('SELECT * FROM keys').fetchall()],
+                   'prices': [dict(r) for r in c.execute('SELECT * FROM prices').fetchall()]}
+            c.close(); return self._json(200, out)
+        if p.path == '/api/admin/prices' and self._admin():
+            c = db(); rows = c.execute('SELECT * FROM prices').fetchall(); c.close()
+            return self._json(200, {'prices': [{'plan': r['plan'], 'pcs': r['pcs'], 'price': r['price']} for r in rows]})
+        return self._json(404, {'error': 'rota não encontrada'})
+    def do_POST(self):
+        p = urlparse(self.path); b = self._body()
+        if p.path == '/api/trial':
+            m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
+            if not m: return self._json(400, {'error': 'máquina inválida'})
+            c = db(); r = c.execute('SELECT started_at FROM trials WHERE machine_id=?', (m,)).fetchone()
+            if not r:
+                c.execute('INSERT INTO trials(machine_id,started_at) VALUES(?,?)', (m, today())); c.commit()
+                start = today()
+            else: start = r['started_at']
+            c.close()
+            used = (datetime.strptime(today(), '%Y-%m-%d') - datetime.strptime(start, '%Y-%m-%d')).days
+            return self._json(200, {'ok': True, 'started_at': start, 'days_left': max(0, TRIAL_DAYS - used)})
+        if p.path == '/api/activate':
+            code = str(b.get('code', '')).strip().upper(); m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
+            if not code or not m: return self._json(400, {'error': 'Confira a chave digitada.'})
+            c = db(); r = c.execute('SELECT * FROM keys WHERE code=?', (code,)).fetchone()
+            if not r: c.close(); return self._json(404, {'error': 'Chave não encontrada. Confira e tente de novo.'})
+            if r['blocked']: c.close(); return self._json(403, {'error': 'Esta chave foi bloqueada. Fale com o suporte.'})
+            have = c.execute('SELECT COUNT(*) n FROM activations WHERE code=?', (code,)).fetchone()['n']
+            mine = c.execute('SELECT 1 FROM activations WHERE code=? AND machine_id=?', (code, m)).fetchone()
+            if not mine and have >= r['pcs']:
+                c.close(); return self._json(403, {'error': 'Esta chave já está em uso em outro computador.'})
+            if not mine:
+                c.execute('INSERT INTO activations(code,machine_id,activated_at,last_seen) VALUES(?,?,?,?)', (code, m, iso(now()), iso(now())))
+                if r['plan'] == 'vitalicio':
+                    c.execute("UPDATE keys SET updates_until=? WHERE code=? AND (updates_until IS NULL OR updates_until='')", (iso(add_months(now(), 12))[:10], code))
+                c.commit()
+            st = key_status(c, code, m); c.close()
+            return self._json(200, st)
+        if p.path == '/api/status':
+            code = str(b.get('code', '')).strip().upper(); m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
+            c = db(); st = key_status(c, code, m); c.close()
+            return self._json(200, st)
+        if p.path == '/api/buy/start':
+            plan = str(b.get('plan', '')).strip(); pcs = int(b.get('pcs') or 1)
+            m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
+            buyer = str(b.get('buyer', '')).strip()[:80]
+            if plan not in list(PLANS) + ['vitalicio']: return self._json(400, {'error': 'Escolha o plano.'})
+            if pcs < 1 or pcs > 50 or not m: return self._json(400, {'error': 'Confira os dados da compra.'})
+            c = db(); pr = c.execute('SELECT price FROM prices WHERE plan=? AND pcs=?', (plan, pcs)).fetchone()
+            if not pr: c.close(); return self._json(400, {'error': 'Preço deste plano ainda não definido. Fale com o suporte.'})
+            txid = 'EB' + secrets.token_hex(8).upper()
+            c.execute('INSERT INTO charges(txid,code,machine_id,plan,pcs,amount,status,created_at,buyer) VALUES(?,?,?,?,?,?,?,?,?)',
+                      (txid, '', m, plan, pcs, pr['price'], 'pendente', iso(now()), buyer))
+            c.commit(); c.close()
+            if get_meta('efi_ready') == '1':
+                pass  # gerar cobranca Efi aqui
+            return self._json(200, {'txid': txid, 'amount': pr['price'], 'status': 'pendente',
+                                    'message': 'Cobrança criada. O QR Code do Pix aparecerá aqui quando o Pix automático estiver ligado.'})
+        if p.path == '/api/renew/start':
+            code = str(b.get('code', '')).strip().upper(); plan = str(b.get('plan', '')).strip()
+            m = re.sub(r'[^a-f0-9]', '', str(b.get('machine_id', '')).lower())[:64]
+            if plan not in PLANS: return self._json(400, {'error': 'Escolha o plano.'})
+            c = db(); r = c.execute('SELECT * FROM keys WHERE code=?', (code,)).fetchone()
+            if not r: c.close(); return self._json(404, {'error': 'Chave não encontrada.'})
+            pr = c.execute('SELECT price FROM prices WHERE plan=? AND pcs=?', (plan, r['pcs'])).fetchone()
+            if not pr: c.close(); return self._json(400, {'error': 'Preço deste plano ainda não definido. Fale com o suporte.'})
+            txid = 'EB' + secrets.token_hex(8).upper()
+            c.execute('INSERT INTO charges(txid,code,machine_id,plan,pcs,amount,status,created_at) VALUES(?,?,?,?,?,?,?,?)',
+                      (txid, code, m, plan, r['pcs'], pr['price'], 'pendente', iso(now())))
+            c.commit(); c.close()
+            # Pix automatico (Efi) entra quando as credenciais estiverem configuradas (LIC_EFI_OK=1).
+            if get_meta('efi_ready') == '1':
+                pass  # gerar cobranca Efi aqui
+            return self._json(200, {'txid': txid, 'amount': pr['price'], 'status': 'pendente',
+                                    'message': 'Cobrança criada. O QR Code do Pix aparecerá aqui quando o Pix automático estiver ligado.'})
+        if p.path == '/api/renew/check':
+            txid = str(b.get('txid', '')).strip()
+            c = db(); r = c.execute('SELECT * FROM charges WHERE txid=?', (txid,)).fetchone()
+            if not r: c.close(); return self._json(404, {'error': 'Cobrança não encontrada.'})
+            out = {'paid': r['status'] == 'pago'}
+            if out:
+                k = c.execute('SELECT valid_until,updates_until,plan FROM keys WHERE code=?', (r['code'],)).fetchone()
+                if k:
+                    out['valid_until'] = k['valid_until']; out['updates_until'] = k['updates_until']; out['plan'] = k['plan']
+                out['code'] = r['code']
+            c.close(); return self._json(200, out)
+        if p.path == '/api/efi/webhook':
+            # Efí chama aqui quando o Pix cai. Marca pago e estende a validade.
+            txid = str(b.get('txid', '')).strip()
+            c = db(); r = c.execute('SELECT * FROM charges WHERE txid=?', (txid,)).fetchone()
+            if r and r['status'] != 'pago':
+                c.execute("UPDATE charges SET status='pago',paid_at=? WHERE txid=?", (iso(now()), txid))
+                if not r['code']:
+                    code = new_code()
+                    vu = '' if r['plan'] == 'vitalicio' else iso(add_months(now(), PLANS[r['plan']]))[:10]
+                    uu = iso(add_months(now(), 12))[:10] if r['plan'] == 'vitalicio' else vu
+                    c.execute('INSERT INTO keys(code,buyer,plan,pcs,created_at,valid_until,updates_until,note) VALUES(?,?,?,?,?,?,?,?)',
+                              (code, r['buyer'] or 'Compra pelo programa', r['plan'], r['pcs'], iso(now()), vu, uu, 'txid ' + txid))
+                    c.execute('INSERT INTO activations(code,machine_id,activated_at,last_seen) VALUES(?,?,?,?)', (code, r['machine_id'], iso(now()), iso(now())))
+                    c.execute('UPDATE charges SET code=? WHERE txid=?', (code, txid))
+                else:
+                    k = c.execute('SELECT * FROM keys WHERE code=?', (r['code'],)).fetchone()
+                    if k and r['plan'] in PLANS:
+                        base = datetime.strptime(k['valid_until'], '%Y-%m-%d') if k['valid_until'] and k['valid_until'] >= today() else now()
+                        nv = iso(add_months(base, PLANS[r['plan']]))[:10]
+                        c.execute('UPDATE keys SET valid_until=?,updates_until=? WHERE code=?', (nv, nv, r['code']))
+                c.commit()
+            c.close(); return self._json(200, {'ok': True})
+        if p.path == '/api/admin/key' and self._admin():
+            buyer = str(b.get('buyer', '')).strip()[:80]; plan = str(b.get('plan', '')).strip()
+            pcs = int(b.get('pcs') or 1)
+            if not buyer: return self._json(400, {'error': 'Digite o nome do comprador.'})
+            if plan not in list(PLANS) + ['vitalicio']: return self._json(400, {'error': 'Escolha o plano.'})
+            if pcs < 1 or pcs > 50: return self._json(400, {'error': 'Número de computadores inválido.'})
+            code = new_code()
+            vu = '' if plan == 'vitalicio' else iso(add_months(now(), PLANS[plan]))[:10]
+            uu = iso(add_months(now(), 12))[:10] if plan == 'vitalicio' else vu
+            c = db(); c.execute('INSERT INTO keys(code,buyer,plan,pcs,created_at,valid_until,updates_until) VALUES(?,?,?,?,?,?,?)',
+                                (code, buyer, plan, pcs, iso(now()), vu, uu)); c.commit(); c.close()
+            return self._json(200, {'ok': True, 'code': code, 'valid_until': vu})
+        if p.path == '/api/admin/block' and self._admin():
+            code = str(b.get('code', '')).strip().upper(); blocked = 1 if b.get('blocked', True) else 0
+            c = db(); c.execute('UPDATE keys SET blocked=? WHERE code=?', (blocked, code)); c.commit(); c.close()
+            return self._json(200, {'ok': True})
+        if p.path == '/api/admin/prices' and self._admin():
+            rows = b.get('prices') or []
+            c = db()
+            for r in rows:
+                if r.get('plan') in list(PLANS) + ['vitalicio']:
+                    c.execute('INSERT INTO prices(plan,pcs,price) VALUES(?,?,?) ON CONFLICT(plan,pcs) DO UPDATE SET price=excluded.price',
+                              (r['plan'], int(r.get('pcs') or 1), int(r.get('price') or 0)))
+            c.commit(); c.close(); return self._json(200, {'ok': True})
+        if p.path == '/api/admin/restore' and self._admin():
+            ks = b.get('keys') or []; ps = b.get('prices') or []
+            c = db(); n = 0
+            for k in ks:
+                if not k.get('code'): continue
+                c.execute('INSERT INTO keys(code,buyer,plan,pcs,created_at,valid_until,updates_until,blocked,note) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(code) DO NOTHING',
+                          (k.get('code'), k.get('buyer',''), k.get('plan','mensal'), int(k.get('pcs') or 1), k.get('created_at') or iso(now()),
+                           k.get('valid_until') or '', k.get('updates_until') or '', int(k.get('blocked') or 0), k.get('note','')))
+                n += c.total_changes and 1
+            for r in ps:
+                c.execute('INSERT INTO prices(plan,pcs,price) VALUES(?,?,?) ON CONFLICT(plan,pcs) DO UPDATE SET price=excluded.price',
+                          (r.get('plan'), int(r.get('pcs') or 1), int(r.get('price') or 0)))
+            c.commit(); c.close(); return self._json(200, {'ok': True, 'restored': len(ks)})
+        if p.path == '/api/admin/update' and self._admin():
+            ver = str(b.get('version', '')).strip(); notes = str(b.get('notes', '')).strip()[:400]
+            data = b.get('file_base64') or ''
+            if not ver or not data: return self._json(400, {'error': 'Versão e arquivo são obrigatórios.'})
+            raw = base64.b64decode(data)
+            fn = 'event-bar-%s.exe' % re.sub(r'[^0-9.]', '', ver)
+            with open(os.path.join(UP_DIR, fn), 'wb') as f: f.write(raw)
+            c = db(); c.execute('INSERT INTO updates(version,filename,notes,uploaded_at) VALUES(?,?,?,?) ON CONFLICT(version) DO UPDATE SET filename=excluded.filename,notes=excluded.notes,uploaded_at=excluded.uploaded_at',
+                                (ver, fn, notes, iso(now())))
+            c.commit(); c.close(); return self._json(200, {'ok': True, 'version': ver})
+        return self._json(404, {'error': 'rota não encontrada'})
+
+if __name__ == '__main__':
+    schema()
+    if not ADMIN_TOKEN:
+        ADMIN_TOKEN = get_meta('admin_token') or secrets.token_hex(16)
+        set_meta('admin_token', ADMIN_TOKEN)
+        print('ADMIN TOKEN (guarde):', ADMIN_TOKEN)
+    print('Servidor de licenças Event Bar na porta', PORT)
+    ThreadingHTTPServer(('0.0.0.0', PORT), H).serve_forever()
