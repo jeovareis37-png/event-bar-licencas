@@ -18,25 +18,50 @@ def now(): return datetime.now()
 def iso(d): return d.strftime('%Y-%m-%dT%H:%M:%S')
 def today(): return datetime.now().strftime('%Y-%m-%d')
 
+DATABASE_URL = os.environ.get('DATABASE_URL', '').strip()
+if DATABASE_URL:
+    import psycopg2
+    import psycopg2.extras
+
+class _PGConn:
+    def __init__(self, conn):
+        self._c = conn
+    def execute(self, sql, params=()):
+        cur = self._c.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
+        cur.execute(sql.replace('?', '%s'), tuple(params))
+        return cur
+    def commit(self): self._c.commit()
+    def close(self): self._c.close()
+
 def db():
+    if DATABASE_URL:
+        return _PGConn(psycopg2.connect(DATABASE_URL, connect_timeout=15))
     c = sqlite3.connect(DB); c.row_factory = sqlite3.Row
     c.execute('PRAGMA journal_mode=WAL')
     return c
 
+SCHEMA_SQL = [
+    "CREATE TABLE IF NOT EXISTS keys(code TEXT PRIMARY KEY,buyer TEXT,plan TEXT,pcs INTEGER,created_at TEXT,valid_until TEXT,updates_until TEXT,blocked INTEGER DEFAULT 0,note TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS activations(code TEXT,machine_id TEXT,activated_at TEXT,last_seen TEXT,PRIMARY KEY(code,machine_id))",
+    "CREATE TABLE IF NOT EXISTS trials(machine_id TEXT PRIMARY KEY,started_at TEXT,name TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS prices(plan TEXT,pcs INTEGER,price INTEGER,PRIMARY KEY(plan,pcs))",
+    "CREATE TABLE IF NOT EXISTS charges(txid TEXT PRIMARY KEY,code TEXT,machine_id TEXT,plan TEXT,pcs INTEGER,amount INTEGER,status TEXT,created_at TEXT,paid_at TEXT,buyer TEXT DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS updates(version TEXT PRIMARY KEY,filename TEXT,notes TEXT,uploaded_at TEXT)",
+    "CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT)",
+]
+
 def schema():
     c = db()
-    c.executescript('''
-    CREATE TABLE IF NOT EXISTS keys(code TEXT PRIMARY KEY,buyer TEXT,plan TEXT,pcs INTEGER,created_at TEXT,valid_until TEXT,updates_until TEXT,blocked INTEGER DEFAULT 0,note TEXT DEFAULT '');
-    CREATE TABLE IF NOT EXISTS activations(code TEXT,machine_id TEXT,activated_at TEXT,last_seen TEXT,PRIMARY KEY(code,machine_id));
-    CREATE TABLE IF NOT EXISTS trials(machine_id TEXT PRIMARY KEY,started_at TEXT,name TEXT DEFAULT '');
-    CREATE TABLE IF NOT EXISTS prices(plan TEXT,pcs INTEGER,price INTEGER,PRIMARY KEY(plan,pcs));
-    CREATE TABLE IF NOT EXISTS charges(txid TEXT PRIMARY KEY,code TEXT,machine_id TEXT,plan TEXT,pcs INTEGER,amount INTEGER,status TEXT,created_at TEXT,paid_at TEXT,buyer TEXT DEFAULT '');
-    CREATE TABLE IF NOT EXISTS updates(version TEXT PRIMARY KEY,filename TEXT,notes TEXT,uploaded_at TEXT);
-    CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY,v TEXT);
-    ''')
+    for s in SCHEMA_SQL:
+        c.execute(s)
     c.commit(); c.close()
     try:
-        c2 = db(); c2.execute("ALTER TABLE trials ADD COLUMN name TEXT DEFAULT ''"); c2.commit(); c2.close()
+        c2 = db()
+        if DATABASE_URL:
+            c2.execute("ALTER TABLE trials ADD COLUMN IF NOT EXISTS name TEXT DEFAULT ''")
+        else:
+            c2.execute("ALTER TABLE trials ADD COLUMN name TEXT DEFAULT ''")
+        c2.commit(); c2.close()
     except Exception:
         pass
 
